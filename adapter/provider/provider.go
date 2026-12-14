@@ -125,6 +125,7 @@ type proxySetProvider struct {
 	baseProvider
 	*resource.Fetcher[[]C.Proxy]
 	subscriptionInfo *SubscriptionInfo
+	quota            subscriptionQuota
 }
 
 func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
@@ -136,7 +137,7 @@ func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
 		TestUrl:          pp.healthCheck.url,
 		ExpectedStatus:   pp.healthCheck.expectedStatus.String(),
 		UpdatedAt:        pp.UpdatedAt(),
-		SubscriptionInfo: pp.subscriptionInfo,
+		SubscriptionInfo: pp.getSubscriptionInfo(),
 	})
 }
 
@@ -156,9 +157,6 @@ func (pp *proxySetProvider) Initial() error {
 	_, err := pp.Fetcher.Initial()
 	if err != nil {
 		return err
-	}
-	if subscriptionInfo := cachefile.Cache().GetSubscriptionInfo(pp.Name()); subscriptionInfo != "" {
-		pp.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
 	}
 	pp.closeAllConnections()
 	return nil
@@ -208,10 +206,12 @@ func NewProxySetProvider(name string, interval time.Duration, payload []map[stri
 	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, pd.setProxies)
 	pd.Fetcher = fetcher
 	if httpVehicle, ok := vehicle.(*resource.HTTPVehicle); ok {
+		pd.setSubscriptionInfo(cachefile.Cache().GetSubscriptionInfo(name), false)
 		httpVehicle.SetInRead(func(resp *http.Response) {
-			if subscriptionInfo := resp.Header.Get("subscription-userinfo"); subscriptionInfo != "" {
-				cachefile.Cache().SetSubscriptionInfo(name, subscriptionInfo)
-				pd.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
+			userinfo := resp.Header.Get("subscription-userinfo")
+			if (resp.StatusCode >= 200 && resp.StatusCode < 300) ||
+				(resp.StatusCode == http.StatusNotModified && userinfo != "") {
+				pd.setSubscriptionInfo(userinfo, true)
 			}
 		})
 	}

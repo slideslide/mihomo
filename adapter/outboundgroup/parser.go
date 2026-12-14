@@ -37,6 +37,7 @@ type GroupCommonOption struct {
 	Filter              string   `group:"filter,omitempty"`
 	ExcludeFilter       string   `group:"exclude-filter,omitempty"`
 	ExcludeType         string   `group:"exclude-type,omitempty"`
+	ExcludeExhausted    bool     `group:"exclude-exhausted,omitempty"`
 	ExpectedStatus      string   `group:"expected-status,omitempty"`
 	IncludeAll          bool     `group:"include-all,omitempty"`
 	IncludeAllProxies   bool     `group:"include-all-proxies,omitempty"`
@@ -191,7 +192,12 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		if err != nil {
 			return nil, err
 		}
-		return NewURLTest(groupOption, opt, emptyFallback, providers)
+		group, err := NewURLTest(groupOption, opt, emptyFallback, providers)
+		if err != nil {
+			return nil, err
+		}
+		group.excludeExhausted = groupOption.ExcludeExhausted
+		return group, nil
 	case "select":
 		opt := SelectorOption{}
 		err = decoder.Decode(config, &opt)
@@ -205,7 +211,12 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		if err != nil {
 			return nil, err
 		}
-		return NewFallback(groupOption, opt, emptyFallback, providers)
+		group, err := NewFallback(groupOption, opt, emptyFallback, providers)
+		if err != nil {
+			return nil, err
+		}
+		group.excludeExhausted = groupOption.ExcludeExhausted
+		return group, nil
 	case "load-balance":
 		opt := LoadBalanceOption{}
 		err = decoder.Decode(config, &opt)

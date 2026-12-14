@@ -34,10 +34,12 @@ type GroupBase struct {
 	testTimeout       int
 	maxFailedTimes    int
 	emptyFallback     C.Proxy
+	excludeExhausted  bool
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
 	providerVersions []uint32
+	quotaExcluded    []bool
 	providerProxies  []C.Proxy
 }
 
@@ -120,49 +122,48 @@ func (gb *GroupBase) Touch() {
 }
 
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
-	providerVersions := make([]uint32, len(gb.providers))
-	for i, pd := range gb.providers {
-		if touch { // touch first
-			pd.Touch()
-		}
-		providerVersions[i] = pd.Version()
+	if touch {
+		gb.Touch()
 	}
 
 	// thread safe
 	gb.getProxiesMutex.Lock()
 	defer gb.getProxiesMutex.Unlock()
 
-	// return the cached proxies if version not changed
-	if slices.Equal(providerVersions, gb.providerVersions) {
+	providerVersions := make([]uint32, len(gb.providers))
+	for index, pd := range gb.providers {
+		providerVersions[index] = pd.Version()
+	}
+	var quotaExcluded []bool
+	if gb.excludeExhausted {
+		quotaExcluded = gb.exhaustedProviders(time.Now())
+	}
+	if gb.providerProxies != nil && slices.Equal(providerVersions, gb.providerVersions) && slices.Equal(quotaExcluded, gb.quotaExcluded) {
 		return gb.providerProxies
 	}
 
 	var proxies []C.Proxy
-	if len(gb.filterRegs) == 0 {
-		for _, pd := range gb.providers {
-			proxies = append(proxies, pd.Proxies()...)
+	for index, pd := range gb.providers {
+		if quotaExcluded != nil && quotaExcluded[index] {
+			continue
 		}
-	} else {
-		for _, pd := range gb.providers {
-			if pd.VehicleType() == P.Compatible { // compatible provider unneeded filter
-				proxies = append(proxies, pd.Proxies()...)
-				continue
-			}
+		providerProxies := pd.Proxies()
+		if len(gb.filterRegs) == 0 || pd.VehicleType() == P.Compatible {
+			proxies = append(proxies, providerProxies...)
+			continue
+		}
 
-			var newProxies []C.Proxy
-			proxiesSet := map[string]struct{}{}
-			for _, filterReg := range gb.filterRegs {
-				for _, p := range pd.Proxies() {
-					name := p.Name()
-					if mat, _ := filterReg.MatchString(name); mat {
-						if _, ok := proxiesSet[name]; !ok {
-							proxiesSet[name] = struct{}{}
-							newProxies = append(newProxies, p)
-						}
+		proxiesSet := map[string]struct{}{}
+		for _, filterReg := range gb.filterRegs {
+			for _, p := range providerProxies {
+				name := p.Name()
+				if mat, _ := filterReg.MatchString(name); mat {
+					if _, ok := proxiesSet[name]; !ok {
+						proxiesSet[name] = struct{}{}
+						proxies = append(proxies, p)
 					}
 				}
 			}
-			proxies = append(proxies, newProxies...)
 		}
 	}
 
@@ -229,6 +230,7 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 
 	// only cache when proxies not empty
 	gb.providerVersions = providerVersions
+	gb.quotaExcluded = quotaExcluded
 	gb.providerProxies = proxies
 
 	return proxies
