@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,7 @@ type AnyTLSOption struct {
 	JLSOpts                  JLSOptions       `proxy:"jls-opts,omitempty"`
 	ClientFingerprint        string           `proxy:"client-fingerprint,omitempty"`
 	SkipCertVerify           bool             `proxy:"skip-cert-verify,omitempty"`
+	SystemDNSOnly            bool             `proxy:"system-dns-only,omitempty"`
 	NameCertVerify           string           `proxy:"name-cert-verify,omitempty"`
 	Fingerprint              string           `proxy:"fingerprint,omitempty"`
 	Certificate              string           `proxy:"certificate,omitempty"`
@@ -92,6 +94,14 @@ func (t *AnyTLS) Close() error {
 }
 
 func NewAnyTLS(option AnyTLSOption) (*AnyTLS, error) {
+	if option.SystemDNSOnly {
+		if option.SkipCertVerify || option.IPVersion == C.IPv6Only {
+			return nil, errors.New("AnyTLS system-dns-only requires certificate verification and IPv4")
+		}
+		if _, err := netip.ParseAddr(option.Server); err == nil {
+			return nil, errors.New("AnyTLS system-dns-only requires a server hostname")
+		}
+	}
 	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
 	outbound := &AnyTLS{
 		Base: NewBase(BaseOption{
@@ -110,6 +120,12 @@ func NewAnyTLS(option AnyTLSOption) (*AnyTLS, error) {
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 	singDialer := proxydialer.NewSingDialer(outbound.dialer)
+	if option.SystemDNSOnly {
+		singDialer = anyTLSSystemDNSDialer{
+			SingDialer: singDialer,
+			lookupIP:   (&net.Resolver{}).LookupNetIP,
+		}
+	}
 
 	tOption := anytls.ClientConfig{
 		Password:                 option.Password,
