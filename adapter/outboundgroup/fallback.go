@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/callback"
@@ -13,13 +14,17 @@ import (
 	P "github.com/metacubex/mihomo/constant/provider"
 )
 
-type FallbackOption struct{}
+type FallbackOption struct {
+	RetryProviders bool `group:"retry-providers,omitempty"`
+}
 
 type Fallback struct {
 	*GroupBase
 	disableUDP     bool
 	testUrl        string
+	selectionMu    sync.Mutex
 	selected       string
+	retryProviders bool
 	expectedStatus string
 }
 
@@ -30,8 +35,15 @@ func (f *Fallback) Now() string {
 
 // DialContext implements C.ProxyAdapter
 func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	proxy := f.findAliveProxy(true)
-	c, err := proxy.DialContext(ctx, metadata)
+	proxies := f.GetProxies(true)
+	proxy := f.choose(proxies)
+	var c C.Conn
+	var err error
+	if f.retryProviders {
+		proxy, c, err = f.dialProviders(ctx, metadata, proxy, proxies)
+	} else {
+		c, err = proxy.DialContext(ctx, metadata)
+	}
 	if err == nil {
 		c.AppendToChains(f)
 	} else {
@@ -89,7 +101,7 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
 		"all":            all,
 		"testUrl":        f.testUrl,
 		"expectedStatus": f.expectedStatus,
-		"fixed":          f.selected,
+		"fixed":          f.fixedName(),
 		"hidden":         f.Hidden(),
 		"icon":           f.Icon(),
 		"emptyFallback":  f.EmptyFallback().Name(),
@@ -103,24 +115,73 @@ func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 }
 
 func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
-	proxies := f.GetProxies(touch)
+	return f.choose(f.GetProxies(touch))
+}
+
+func (f *Fallback) fixedName() string {
+	f.selectionMu.Lock()
+	defer f.selectionMu.Unlock()
+	return f.selected
+}
+
+func (f *Fallback) choose(proxies []C.Proxy) C.Proxy {
+	f.selectionMu.Lock()
+	defer f.selectionMu.Unlock()
+	var pending C.Proxy
+	var first C.Proxy
 	for _, proxy := range proxies {
-		if len(f.selected) == 0 {
-			if proxy.AliveForTestUrl(f.testUrl) {
-				return proxy
-			}
-		} else {
-			if proxy.Name() == f.selected {
-				if proxy.AliveForTestUrl(f.testUrl) {
-					return proxy
-				} else {
-					f.selected = ""
-				}
+		if !proxy.AliveForTestUrl(f.testUrl) {
+			continue
+		}
+		if f.selected != "" && proxy.Name() == f.selected {
+			return proxy
+		}
+		if pending == nil {
+			pending = proxy
+		}
+		if first == nil && (!f.retryProviders || proxy.LastDelayForTestUrl(f.testUrl) != 0xffff) {
+			first = proxy
+			if f.selected == "" {
+				return first
 			}
 		}
 	}
-
+	f.selected = ""
+	if first != nil {
+		return first
+	}
+	if pending != nil {
+		return pending
+	}
 	return proxies[0]
+}
+
+func (f *Fallback) dialProviders(ctx context.Context, metadata *C.Metadata, first C.Proxy, proxies []C.Proxy) (C.Proxy, C.Conn, error) {
+	last := first
+	if err := ctx.Err(); err != nil {
+		return first, nil, err
+	}
+	conn, err := first.DialContext(ctx, metadata.Clone())
+	if err == nil || conn != nil || ctx.Err() != nil || errors.Is(err, C.ErrNotSupport) {
+		return first, conn, err
+	}
+	tried := map[string]bool{first.ProxyInfo().ProviderName: true}
+	for _, proxy := range proxies {
+		providerName := proxy.ProxyInfo().ProviderName
+		if tried[providerName] || !proxy.AliveForTestUrl(f.testUrl) || proxy.LastDelayForTestUrl(f.testUrl) == 0xffff {
+			continue
+		}
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return last, nil, cancelErr
+		}
+		tried[providerName] = true
+		last = proxy
+		conn, err = proxy.DialContext(ctx, metadata.Clone())
+		if err == nil || conn != nil || ctx.Err() != nil || errors.Is(err, C.ErrNotSupport) || len(tried) >= 4 {
+			break
+		}
+	}
+	return last, conn, err
 }
 
 func (f *Fallback) Set(name string) error {
@@ -136,7 +197,7 @@ func (f *Fallback) Set(name string) error {
 		return errors.New("proxy not exist")
 	}
 
-	f.selected = name
+	f.ForceSet(name)
 	if !p.AliveForTestUrl(f.testUrl) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
 		defer cancel()
@@ -148,6 +209,8 @@ func (f *Fallback) Set(name string) error {
 }
 
 func (f *Fallback) ForceSet(name string) {
+	f.selectionMu.Lock()
+	defer f.selectionMu.Unlock()
 	f.selected = name
 }
 
@@ -175,6 +238,7 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
 			Providers:      providers,
 		}),
 		disableUDP:     option.DisableUDP,
+		retryProviders: fallbackOption.RetryProviders,
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,
 	}, nil
