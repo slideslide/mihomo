@@ -4,11 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
+	"sync"
 
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
-	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -20,13 +19,13 @@ type URLTestOption struct {
 
 type URLTest struct {
 	*GroupBase
+	stateMux       sync.RWMutex
 	selected       string
 	testUrl        string
 	expectedStatus string
 	tolerance      uint16
 	disableUDP     bool
-	fastNode       C.Proxy
-	fastSingle     *singledo.Single[C.Proxy]
+	fastName       string
 }
 
 func (u *URLTest) Now() string {
@@ -48,9 +47,16 @@ func (u *URLTest) Set(name string) error {
 	return nil
 }
 
+func (u *URLTest) getSelected() string {
+	u.stateMux.RLock()
+	defer u.stateMux.RUnlock()
+	return u.selected
+}
+
 func (u *URLTest) ForceSet(name string) {
+	u.stateMux.Lock()
 	u.selected = name
-	u.fastSingle.Reset()
+	u.stateMux.Unlock()
 }
 
 // DialContext implements C.ProxyAdapter
@@ -94,58 +100,38 @@ func (u *URLTest) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	return u.fast(touch)
 }
 
-func (u *URLTest) healthCheck() {
-	u.fastSingle.Reset()
-	u.GroupBase.healthCheck()
-	u.fastSingle.Reset()
-}
-
 func (u *URLTest) fast(touch bool) C.Proxy {
-	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
-		proxies := u.GetProxies(touch)
-		if u.selected != "" {
-			for _, proxy := range proxies {
-				if !proxy.AliveForTestUrl(u.testUrl) {
-					continue
-				}
-				if proxy.Name() == u.selected {
-					u.fastNode = proxy
-					return proxy, nil
-				}
-			}
+	proxies := u.GetProxies(touch)
+	u.stateMux.Lock()
+	defer u.stateMux.Unlock()
+
+	var best, current C.Proxy
+	var bestDelay, currentDelay uint16
+	for _, proxy := range proxies {
+		if !proxy.AliveForTestUrl(u.testUrl) {
+			continue
 		}
-
-		fast := proxies[0]
-		minDelay := fast.LastDelayForTestUrl(u.testUrl)
-		fastNotExist := true
-
-		for _, proxy := range proxies[1:] {
-			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
-				fastNotExist = false
-			}
-
-			if !proxy.AliveForTestUrl(u.testUrl) {
-				continue
-			}
-
-			delay := proxy.LastDelayForTestUrl(u.testUrl)
-			if delay < minDelay {
-				fast = proxy
-				minDelay = delay
-			}
-
+		name := proxy.Name()
+		if u.selected != "" && name == u.selected {
+			u.fastName = name
+			return proxy
 		}
-		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
-			u.fastNode = fast
+		delay := proxy.LastDelayForTestUrl(u.testUrl)
+		if name == u.fastName && current == nil {
+			current, currentDelay = proxy, delay
 		}
-		return u.fastNode, nil
-	})
-	if shared && touch { // a shared fastSingle.Do() may cause providers untouched, so we touch them again
-		u.Touch()
+		if best == nil || delay < bestDelay {
+			best, bestDelay = proxy, delay
+		}
 	}
-
-	return elm
+	if best == nil {
+		best = proxies[0]
+	} else if current != nil && (bestDelay == 0xffff ||
+		(currentDelay != 0xffff && uint32(currentDelay) <= uint32(bestDelay)+uint32(u.tolerance))) {
+		best = current
+	}
+	u.fastName = best.Name()
+	return best
 }
 
 // SupportUDP implements C.ProxyAdapter
@@ -173,7 +159,7 @@ func (u *URLTest) MarshalJSON() ([]byte, error) {
 		"all":            all,
 		"testUrl":        u.testUrl,
 		"expectedStatus": u.expectedStatus,
-		"fixed":          u.selected,
+		"fixed":          u.getSelected(),
 		"hidden":         u.Hidden(),
 		"icon":           u.Icon(),
 		"emptyFallback":  u.EmptyFallback().Name(),
@@ -210,7 +196,6 @@ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFall
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
-		fastSingle:     singledo.NewSingle[C.Proxy](time.Second * 10),
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,
