@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
@@ -16,6 +17,7 @@ type retryTestProxy struct {
 	provider string
 	attempts *[]string
 	result   C.Conn
+	stall    bool
 }
 
 func (proxy *retryTestProxy) ProxyInfo() C.ProxyInfo {
@@ -29,6 +31,10 @@ func (proxy *retryTestProxy) Adapter() C.ProxyAdapter {
 func (proxy *retryTestProxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	*proxy.attempts = append(*proxy.attempts, proxy.name+metadata.Host)
 	metadata.Host = "changed"
+	if proxy.stall {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if proxy.result == nil {
 		return nil, errors.New("dial failed")
 	}
@@ -123,5 +129,13 @@ func TestFallbackRetryProvidersConfig(t *testing.T) {
 	conn, err := group.DialContext(context.Background(), &C.Metadata{Host: ".example"})
 	if err != nil || conn != reserve.result || !reflect.DeepEqual(attempts, []string{"primary.example", "backup.example", "reserve.example"}) {
 		t.Fatalf("parsed fallback did not retry providers: attempts=%v, conn=%v, err=%v", attempts, conn, err)
+	}
+	attempts = nil
+	primary.stall, backup.stall = true, true
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	conn, err = group.DialContext(ctx, &C.Metadata{Host: ".example"})
+	if err != nil || ctx.Err() != nil || conn != reserve.result || !reflect.DeepEqual(attempts, []string{"primary.example", "backup.example", "reserve.example"}) {
+		t.Fatalf("stalled providers consumed the shared deadline: attempts=%v, err=%v", attempts, err)
 	}
 }

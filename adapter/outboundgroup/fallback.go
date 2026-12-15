@@ -101,6 +101,7 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
 		"all":            all,
 		"testUrl":        f.testUrl,
 		"expectedStatus": f.expectedStatus,
+		"retryProviders": f.retryProviders,
 		"fixed":          f.fixedName(),
 		"hidden":         f.Hidden(),
 		"icon":           f.Icon(),
@@ -157,31 +158,50 @@ func (f *Fallback) choose(proxies []C.Proxy) C.Proxy {
 }
 
 func (f *Fallback) dialProviders(ctx context.Context, metadata *C.Metadata, first C.Proxy, proxies []C.Proxy) (C.Proxy, C.Conn, error) {
-	last := first
 	if err := ctx.Err(); err != nil {
 		return first, nil, err
 	}
-	conn, err := first.DialContext(ctx, metadata.Clone())
-	if err == nil || conn != nil || ctx.Err() != nil || errors.Is(err, C.ErrNotSupport) {
-		return first, conn, err
-	}
-	tried := map[string]bool{first.ProxyInfo().ProviderName: true}
+	const maxProviders = 4
+	candidates := make([]C.Proxy, 1, maxProviders)
+	candidates[0] = first
+	seen := map[string]bool{first.ProxyInfo().ProviderName: true}
 	for _, proxy := range proxies {
 		providerName := proxy.ProxyInfo().ProviderName
-		if tried[providerName] || !proxy.AliveForTestUrl(f.testUrl) || proxy.LastDelayForTestUrl(f.testUrl) == 0xffff {
+		if seen[providerName] || !proxy.AliveForTestUrl(f.testUrl) || proxy.LastDelayForTestUrl(f.testUrl) == 0xffff {
 			continue
 		}
-		if cancelErr := ctx.Err(); cancelErr != nil {
-			return last, nil, cancelErr
-		}
-		tried[providerName] = true
-		last = proxy
-		conn, err = proxy.DialContext(ctx, metadata.Clone())
-		if err == nil || conn != nil || ctx.Err() != nil || errors.Is(err, C.ErrNotSupport) || len(tried) >= 4 {
+		seen[providerName] = true
+		candidates = append(candidates, proxy)
+		if len(candidates) == maxProviders {
 			break
 		}
 	}
-	return last, conn, err
+	last := first
+	var err error
+	for index, proxy := range candidates {
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return last, nil, cancelErr
+		}
+		if index > 0 && (!proxy.AliveForTestUrl(f.testUrl) || proxy.LastDelayForTestUrl(f.testUrl) == 0xffff) {
+			continue
+		}
+		last = proxy
+		attempt := ctx
+		var cancel context.CancelFunc
+		remaining := len(candidates) - index
+		if deadline, ok := ctx.Deadline(); ok && remaining > 1 {
+			attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(remaining))
+		}
+		var conn C.Conn
+		conn, err = proxy.DialContext(attempt, metadata.Clone())
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil || conn != nil || ctx.Err() != nil || errors.Is(err, C.ErrNotSupport) {
+			return proxy, conn, err
+		}
+	}
+	return last, nil, err
 }
 
 func (f *Fallback) Set(name string) error {
