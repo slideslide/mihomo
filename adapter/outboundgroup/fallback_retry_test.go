@@ -61,6 +61,40 @@ func (*retryTestProvider) HealthCheck()                                         
 func (*retryTestProvider) HealthCheckURL() string                                                { return "" }
 func (*retryTestProvider) RegisterHealthCheckTask(string, utils.IntRanges[uint16], string, uint) {}
 
+func TestURLTestRetryProviders(t *testing.T) {
+	var attempts []string
+	fast := &retryTestProxy{urlTestProxy: urlTestProxy{name: "fast", alive: true, delay: 5}, provider: "two", attempts: &attempts}
+	reserve := &retryTestProxy{urlTestProxy: urlTestProxy{name: "reserve", alive: true, delay: 20}, provider: "one", attempts: &attempts, result: &retryTestConn{}}
+	providers := map[string]P.ProxyProvider{
+		"one": &retryTestProvider{name: "one", proxies: []C.Proxy{reserve}},
+		"two": &retryTestProvider{name: "two", proxies: []C.Proxy{fast}},
+	}
+	parsed, err := ParseProxyGroup(map[string]any{
+		"name": "region", "type": "url-test", "use": []string{"one", "two"},
+		"retry-providers": true, "empty-fallback": "empty",
+	}, map[string]C.Proxy{"empty": reserve}, providers, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := parsed.(*URLTest)
+	conn, err := group.DialContext(context.Background(), &C.Metadata{})
+	if err != nil || conn != reserve.result || !reflect.DeepEqual(attempts, []string{"fast", "reserve"}) || group.Now() != "fast" {
+		t.Fatalf("automatic failover changed ranking or missed reserve: %v %v", attempts, err)
+	}
+	for _, pinned := range []bool{true, false} {
+		attempts = nil
+		group.retryProviders = pinned
+		group.ForceSet("")
+		if pinned {
+			group.ForceSet("fast")
+		}
+		fast.result = &retryTestConn{}
+		if _, err := group.DialContext(context.Background(), &C.Metadata{}); err != nil || !reflect.DeepEqual(attempts, []string{"fast"}) {
+			t.Fatalf("unexpected attempts: %v %v", attempts, err)
+		}
+	}
+}
+
 func TestFallbackRetryProviders(t *testing.T) {
 	var attempts []string
 	node := func(name, provider string, delay uint16) *retryTestProxy {
@@ -90,13 +124,13 @@ func TestFallbackRetryProviders(t *testing.T) {
 	}
 	backup.alive = true
 	metadata := &C.Metadata{Host: ".example"}
-	chosen, conn, err := group.dialProviders(context.Background(), metadata, primary, proxies)
+	chosen, conn, err := dialProviders(context.Background(), metadata, primary, proxies, group.testUrl)
 	if err != nil || chosen != reserve || conn != reserve.result || metadata.Host != ".example" || !reflect.DeepEqual(attempts, []string{"primary.example", "backup.example", "reserve.example"}) {
 		t.Fatalf("unexpected failover: %v, %v", attempts, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := group.dialProviders(ctx, metadata, primary, proxies); !errors.Is(err, context.Canceled) || len(attempts) != 3 {
+	if _, _, err := dialProviders(ctx, metadata, primary, proxies, group.testUrl); !errors.Is(err, context.Canceled) || len(attempts) != 3 {
 		t.Fatal("dialed after cancellation")
 	}
 }

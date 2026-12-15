@@ -14,7 +14,8 @@ import (
 )
 
 type URLTestOption struct {
-	Tolerance uint16 `group:"tolerance,omitempty"`
+	Tolerance      uint16 `group:"tolerance,omitempty"`
+	RetryProviders bool   `group:"retry-providers,omitempty"`
 }
 
 type URLTest struct {
@@ -26,6 +27,7 @@ type URLTest struct {
 	tolerance      uint16
 	disableUDP     bool
 	fastName       string
+	retryProviders bool
 }
 
 func (u *URLTest) Now() string {
@@ -61,8 +63,13 @@ func (u *URLTest) ForceSet(name string) {
 
 // DialContext implements C.ProxyAdapter
 func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
-	proxy := u.fast(true)
-	c, err = proxy.DialContext(ctx, metadata)
+	proxies := u.GetProxies(true)
+	proxy, fixed := u.choose(proxies)
+	if u.retryProviders && !fixed && proxy.ProxyInfo().ProviderName != "" {
+		proxy, c, err = dialProviders(ctx, metadata, proxy, proxies, u.testUrl)
+	} else {
+		c, err = proxy.DialContext(ctx, metadata)
+	}
 	if err == nil {
 		c.AppendToChains(u)
 	} else {
@@ -101,7 +108,11 @@ func (u *URLTest) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 }
 
 func (u *URLTest) fast(touch bool) C.Proxy {
-	proxies := u.GetProxies(touch)
+	proxy, _ := u.choose(u.GetProxies(touch))
+	return proxy
+}
+
+func (u *URLTest) choose(proxies []C.Proxy) (C.Proxy, bool) {
 	u.stateMux.Lock()
 	defer u.stateMux.Unlock()
 
@@ -114,7 +125,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		name := proxy.Name()
 		if u.selected != "" && name == u.selected {
 			u.fastName = name
-			return proxy
+			return proxy, true
 		}
 		delay := proxy.LastDelayForTestUrl(u.testUrl)
 		if name == u.fastName && current == nil {
@@ -131,7 +142,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		best = current
 	}
 	u.fastName = best.Name()
-	return best
+	return best, false
 }
 
 // SupportUDP implements C.ProxyAdapter
@@ -159,6 +170,7 @@ func (u *URLTest) MarshalJSON() ([]byte, error) {
 		"all":            all,
 		"testUrl":        u.testUrl,
 		"expectedStatus": u.expectedStatus,
+		"retryProviders": u.retryProviders,
 		"fixed":          u.getSelected(),
 		"hidden":         u.Hidden(),
 		"icon":           u.Icon(),
@@ -200,6 +212,7 @@ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFall
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,
 		tolerance:      urlTestOption.Tolerance,
+		retryProviders: urlTestOption.RetryProviders,
 	}
 
 	return urlTest, nil

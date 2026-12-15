@@ -40,7 +40,7 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 	var c C.Conn
 	var err error
 	if f.retryProviders {
-		proxy, c, err = f.dialProviders(ctx, metadata, proxy, proxies)
+		proxy, c, err = dialProviders(ctx, metadata, proxy, proxies, f.testUrl)
 	} else {
 		c, err = proxy.DialContext(ctx, metadata)
 	}
@@ -157,7 +157,7 @@ func (f *Fallback) choose(proxies []C.Proxy) C.Proxy {
 	return proxies[0]
 }
 
-func (f *Fallback) dialProviders(ctx context.Context, metadata *C.Metadata, first C.Proxy, proxies []C.Proxy) (C.Proxy, C.Conn, error) {
+func dialProviders(ctx context.Context, metadata *C.Metadata, first C.Proxy, proxies []C.Proxy, testURL string) (C.Proxy, C.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return first, nil, err
 	}
@@ -167,7 +167,7 @@ func (f *Fallback) dialProviders(ctx context.Context, metadata *C.Metadata, firs
 	seen := map[string]bool{first.ProxyInfo().ProviderName: true}
 	for _, proxy := range proxies {
 		providerName := proxy.ProxyInfo().ProviderName
-		if seen[providerName] || !proxy.AliveForTestUrl(f.testUrl) || proxy.LastDelayForTestUrl(f.testUrl) == 0xffff {
+		if providerName == "" || seen[providerName] || !proxy.AliveForTestUrl(testURL) || proxy.LastDelayForTestUrl(testURL) == 0xffff {
 			continue
 		}
 		seen[providerName] = true
@@ -182,7 +182,7 @@ func (f *Fallback) dialProviders(ctx context.Context, metadata *C.Metadata, firs
 		if cancelErr := ctx.Err(); cancelErr != nil {
 			return last, nil, cancelErr
 		}
-		if index > 0 && (!proxy.AliveForTestUrl(f.testUrl) || proxy.LastDelayForTestUrl(f.testUrl) == 0xffff) {
+		if index > 0 && (!proxy.AliveForTestUrl(testURL) || proxy.LastDelayForTestUrl(testURL) == 0xffff) {
 			continue
 		}
 		last = proxy
