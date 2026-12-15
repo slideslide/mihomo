@@ -6,7 +6,9 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
 )
 
 type retryTestProxy struct {
@@ -20,6 +22,10 @@ func (proxy *retryTestProxy) ProxyInfo() C.ProxyInfo {
 	return C.ProxyInfo{ProviderName: proxy.provider}
 }
 
+func (proxy *retryTestProxy) Adapter() C.ProxyAdapter {
+	return nil
+}
+
 func (proxy *retryTestProxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	*proxy.attempts = append(*proxy.attempts, proxy.name+metadata.Host)
 	metadata.Host = "changed"
@@ -30,6 +36,24 @@ func (proxy *retryTestProxy) DialContext(ctx context.Context, metadata *C.Metada
 }
 
 type retryTestConn struct{ C.Conn }
+
+func (*retryTestConn) AppendToChains(C.ProxyAdapter) {}
+
+type retryTestProvider struct {
+	P.ProxyProvider
+	name    string
+	proxies []C.Proxy
+}
+
+func (provider *retryTestProvider) Name() string                                                 { return provider.name }
+func (provider *retryTestProvider) VehicleType() P.VehicleType                                   { return P.HTTP }
+func (provider *retryTestProvider) Proxies() []C.Proxy                                           { return provider.proxies }
+func (provider *retryTestProvider) Count() int                                                   { return len(provider.proxies) }
+func (provider *retryTestProvider) Version() uint32                                              { return 1 }
+func (*retryTestProvider) Touch()                                                                {}
+func (*retryTestProvider) HealthCheck()                                                          {}
+func (*retryTestProvider) HealthCheckURL() string                                                { return "" }
+func (*retryTestProvider) RegisterHealthCheckTask(string, utils.IntRanges[uint16], string, uint) {}
 
 func TestFallbackRetryProviders(t *testing.T) {
 	var attempts []string
@@ -68,5 +92,36 @@ func TestFallbackRetryProviders(t *testing.T) {
 	cancel()
 	if _, _, err := group.dialProviders(ctx, metadata, primary, proxies); !errors.Is(err, context.Canceled) || len(attempts) != 3 {
 		t.Fatal("dialed after cancellation")
+	}
+}
+
+func TestFallbackRetryProvidersConfig(t *testing.T) {
+	var attempts []string
+	primary := &retryTestProxy{urlTestProxy: urlTestProxy{name: "primary", alive: true, delay: 45}, provider: "one", attempts: &attempts}
+	backup := &retryTestProxy{urlTestProxy: urlTestProxy{name: "backup", alive: true, delay: 10}, provider: "two", attempts: &attempts}
+	reserve := &retryTestProxy{urlTestProxy: urlTestProxy{name: "reserve", alive: true, delay: 50}, provider: "three", attempts: &attempts, result: &retryTestConn{}}
+	providers := map[string]P.ProxyProvider{
+		"one":   &retryTestProvider{name: "one", proxies: []C.Proxy{primary}},
+		"two":   &retryTestProvider{name: "two", proxies: []C.Proxy{backup}},
+		"three": &retryTestProvider{name: "three", proxies: []C.Proxy{reserve}},
+	}
+	empty := &retryTestProxy{urlTestProxy: urlTestProxy{name: "empty"}}
+	parsed, err := ParseProxyGroup(map[string]any{
+		"name":            "provider-fallback",
+		"type":            "fallback",
+		"use":             []string{"one", "two", "three"},
+		"empty-fallback":  "empty",
+		"retry-providers": true,
+	}, map[string]C.Proxy{"empty": empty}, providers, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := parsed.(*Fallback)
+	if !group.retryProviders {
+		t.Fatal("retry-providers was not applied to the parsed group")
+	}
+	conn, err := group.DialContext(context.Background(), &C.Metadata{Host: ".example"})
+	if err != nil || conn != reserve.result || !reflect.DeepEqual(attempts, []string{"primary.example", "backup.example", "reserve.example"}) {
+		t.Fatalf("parsed fallback did not retry providers: attempts=%v, conn=%v, err=%v", attempts, conn, err)
 	}
 }
